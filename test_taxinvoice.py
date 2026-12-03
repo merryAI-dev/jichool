@@ -229,7 +229,7 @@ TEMPLATE = ('<p>지출내역</p><table mapping_key="table2"><tr><td>순번</td><
             '<tr><td><input mapping_key="bankNm" value="은행"></td></tr></table>'
             '<input mapping_key="totSumAm" value="총">'
             '<table><tr><td><p>MYSC 출금계좌</p></td><td><p><span>개별계좌 사업은 계좌번호 끝자리 기재해주세요</span></p>'
-            '<p><span>ex. 국민 온드림 236243</span></p></td></tr>'
+            '<p><span>ex. 국민 온드림 123456</span></p></td></tr>'
             '<tr><td><p>비고</p></td><td><p><span>경영기획팀 전달사항, 첨부파일 비밀번호 등</span></p></td></tr></table>')
 
 

@@ -131,7 +131,7 @@ OPS = {
         "description": "열람 권한이 있는 전자결재 문서를 문서번호·제목·본문·기안자·문서함·기간으로 찾는다. "
                        "다른 사람이 기안한 문서도 결재·참조·공개 범위 안이면 나온다. 결과의 docId로 document_view를 호출한다.",
         "path": "/eap/eap110A46",
-        "params": {"doc_no": {"type": "string", "description": "문서번호 (예: MYSC-2025-4940)"},
+        "params": {"doc_no": {"type": "string", "description": "문서번호 (예: MYSC-2025-9001)"},
                    "title": {"type": "string", "description": "제목에 포함된 말"},
                    "content": {"type": "string", "description": "본문에 포함된 말"},
                    "drafter": {"type": "string", "description": "기안자 이름"},
@@ -391,7 +391,7 @@ def main():
     command.set_defaults(run=ops_command)
     command = commands.add_parser("call", help="조회 작업 실행 (출력은 주민번호·계좌번호 마스킹)")
     command.add_argument("op")
-    command.add_argument("params", nargs="?", help="JSON 인자. 예: '{\"doc_no\": \"MYSC-2025-4940\"}'")
+    command.add_argument("params", nargs="?", help="JSON 인자. 예: '{\"doc_no\": \"MYSC-2025-9001\"}'")
     command.add_argument("--raw-out", help="마스킹 전 결과를 이 파일(0600)에만 저장")
     command.set_defaults(run=call_command)
     command = commands.add_parser("tools", help="Claude/GPT 도구 정의 내보내기")

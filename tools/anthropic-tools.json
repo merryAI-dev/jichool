@@ -17,7 +17,7 @@
       "properties": {
         "doc_no": {
           "type": "string",
-          "description": "문서번호 (예: MYSC-2025-4940)"
+          "description": "문서번호 (예: MYSC-2025-9001)"
         },
         "title": {
           "type": "string",

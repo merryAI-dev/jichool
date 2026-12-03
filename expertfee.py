@@ -11,8 +11,8 @@
 - 신분증·통장 사본은 AI가 읽고 그 결과를 spec(JSON)으로 넘긴다. 이 도구는 이미지 판독을 하지 않는다.
 - 주민등록번호는 앞 6자리만 받는다. 전체 번호는 검토안·작업 기록 어디에도 남기지 않는다.
 
-근거 문서: MYSC-2025-1509(기타 4인), 2025-4940/4939(사업소득+원천세 이체), 2025-4938(기타),
-2026-5019(운영비 계좌 지급, 첨부 3종).
+근거 문서: MYSC-2025-9004(기타 4인), 2025-9001/9002(사업소득+원천세 이체), 2025-9003(기타),
+2026-9009(운영비 계좌 지급, 첨부 3종).
 """
 
 import argparse
@@ -42,9 +42,21 @@ DOCUMENTS = (("confirmation", "비용지급확인서"), ("idCard", "신분증 �
 OPERATING_NOTE = "본 사업({program})은 사업비 전용 계좌 없이, 운영비 계좌를 사용하고 있어 운영비 계좌에서 출금 요청드립니다."
 EVIDENCE_OTHER = "9"   # 공통코드 A-11 증빙구분: 9 = 기타 (1=세금계산서, 2=계산서, 8=법인카드 …)
 DRAFTS = CONFIG / "expert-drafts"
-# 원천세를 모으는 회사 운영비 계좌. 근거: 사업비 관리 시트 머리말 "[지출결의 시 참고] MYSC 운영비 계좌",
-# 실제 1212 문서(MYSC-2026-4112 등)의 수취 계좌 801…641·예금주 (주)엠와이소셜컴퍼니와 일치.
-OPERATING = {"bankCd": "040", "bankNm": "국민", "account": "80173704008641", "holder": "(주)엠와이소셜컴퍼니"}
+# 원천세를 모으는 회사 운영비 계좌. 계좌번호는 코드에 두지 않고 사용자 PC의 설정 파일에 한 번 저장한다.
+# 근거: 사업비 관리 시트 머리말 "[지출결의 시 참고] ... 운영비 계좌", 과거 1212 문서의 수취 계좌·예금주.
+OPERATING_FILE = CONFIG / "operating-account.json"
+OPERATING_KEYS = ("bankCd", "bankNm", "account", "holder")
+
+
+def operating_account():
+    try:
+        data = json.loads(OPERATING_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ExpenseError("회사 운영비 계좌가 아직 설정되지 않았습니다. 사업비 관리 시트 머리말의 운영비 계좌(또는 지난 1212 문서의 수취 계좌)로 "
+                           "`expertfee.py set-operating --bank-code <은행코드> --bank <은행명> --account <계좌번호> --holder <예금주>`를 한 번 실행하세요.") from None
+    if not all(str(data.get(key) or "").strip() for key in OPERATING_KEYS):
+        raise ExpenseError(f"운영비 계좌 설정({OPERATING_FILE})에 {', '.join(OPERATING_KEYS)}가 모두 있어야 합니다.")
+    return data
 TRANSFER_CASH = "0360"   # 1212 양식 용도: 보통예금
 FILES = CONFIG / "state" / "expertfee-files"
 
@@ -183,7 +195,7 @@ def to_jpeg(source, target):
 
 
 def document_kinds(path):
-    """파일 이름에 들어 있는 서류 종류를 모두 돌려준다. '신분증, 통장사본_갈민정.pdf'는 신분증·통장 둘 다."""
+    """파일 이름에 들어 있는 서류 종류를 모두 돌려준다. '신분증, 통장사본_갈바다.pdf'는 신분증·통장 둘 다."""
     text = path.stem.lower()
     kinds = [kind for kind, words in DOC_KEYWORDS.items() if any(word.lower() in text for word in words)]
     if not kinds:
@@ -227,7 +239,7 @@ def scan_folders(folders, names=(), aliases=None):
         files.extend(path for path in candidates if path.is_file() and path.suffix.lower() in SCAN_SUFFIXES
                      and not path.name.startswith("."))
     people, unassigned = {}, []
-    aliases = dict(aliases or {})   # 영문 파일명 → 한글 이름 (예: "Minjung Kal" → "갈민정")
+    aliases = dict(aliases or {})   # 영문 파일명 → 한글 이름 (예: "Bada Gal" → "갈바다")
     known = list(names) + list(aliases.values())
     for path in files:
         kinds = document_kinds(path)
@@ -315,8 +327,8 @@ def common_purpose(purposes):
 
 
 def title_for(spec, payees):
-    """제목 규칙(실제 사례): 한 명이면 적요와 같다(5019·4940). 여러 명이면 '사업_공통 용도(첫 사람 외 N인)'(4446).
-    spec.titleStyle이 'total'이면 2025 형식 '사업_공통 용도_(총N인)'(1509)."""
+    """제목 규칙(실제 사례): 한 명이면 적요와 같다(9009·9001). 여러 명이면 '사업_공통 용도(첫 사람 외 N인)'(9010).
+    spec.titleStyle이 'total'이면 2025 형식 '사업_공통 용도_(총N인)'(9004)."""
     if spec.get("title"):
         return spec["title"]
     if len(payees) == 1:
@@ -328,7 +340,7 @@ def title_for(spec, payees):
 
 
 def transfer_title(spec, names, purpose):
-    """1212 원천세 이체 제목(4112·5649·5337): '자금이체_{출금 계좌} -> 국민 운영비 계좌_{용도} 원천세 이체(이름, …)'."""
+    """1212 원천세 이체 제목(9005·9006·9007): '자금이체_{출금 계좌} -> 국민 운영비 계좌_{용도} 원천세 이체(이름, …)'."""
     who = names[0] if len(names) == 1 else (", ".join(names) if len(names) <= 5 else f"{len(names)}인")
     return f"자금이체_{spec.get('projectAccount') or '<사업 계좌>'} -> 국민 운영비 계좌_{purpose} 원천세 이체({who})"
 
@@ -433,7 +445,7 @@ def build_plan(spec, workdir):
         elif documents.get("confirmation"):
             warnings.append(f"{label}: 비용지급확인서에 글자 층이 없어 AI가 읽은 값으로만 대조합니다.")
         if payee.get("holder") and payee.get("name") and payee["holder"].replace(" ", "") != payee["name"].replace(" ", ""):
-            # 영문 예금주(HONG JOONKEE ↔ 홍준기)처럼 같은 사람일 수 있다. 사람이 확인하면 통과.
+            # 영문 예금주(HONG MARU ↔ 홍마루)처럼 같은 사람일 수 있다. 사람이 확인하면 통과.
             if payee.get("holderConfirmed"):
                 warnings.append(f"{label}: 거래처·예금주는 통장 이름 '{payee['holder']}', 적요는 '{payee['name']}'로 올립니다.")
             else:
@@ -469,7 +481,7 @@ def build_plan(spec, workdir):
     if not spec.get("projectConfirmed"):
         issues.append("프로젝트를 사용자에게 확인받은 뒤 projectConfirmed: true로 표시하세요.")
     if funding == "project" and not spec.get("projectAccount"):
-        issues.append("사업 전용 계좌 표기(projectAccount)가 필요합니다. 과거 1212 제목과 같은 표기로. 예: '국민 2026핀테크 236243', '신한 25 중서원 130549 계좌'")
+        issues.append("사업 전용 계좌 표기(projectAccount)가 필요합니다. 과거 1212 제목과 같은 표기로. 예: '국민 2026핀테크 123456', '신한 25 중서원 654321 계좌'")
     notes = spec.get("notes") or ([OPERATING_NOTE.format(program=spec.get("program"))] if funding == "operating" else ["-"])
     withdraw = spec.get("withdraw") or (["국민 운영비 계좌"] if funding == "operating" else [spec.get("projectAccount") or ""])
     plan = {
@@ -570,7 +582,7 @@ def transfer_summary(transfer):
         return {"필요": transfer.get("required", False), "이유": transfer.get("reason")}
     return {"필요": True, "제목": sub["head"]["title"],
             "행": [{"대상": p["name"], "원천세": p["amount"], "적요": p["memo"]} for p in sub["payments"]],
-            "합계": sub["totals"]["tax"], "수취": f"{OPERATING['bankNm']} {OPERATING['account']} {OPERATING['holder']} (운영비 계좌)",
+            "합계": sub["totals"]["tax"], "수취": "{bankNm} {account} {holder} (운영비 계좌)".format(**operating_account()),
             "출금계좌": sub["body"]["withdraw"], "첨부": [a["name"] for a in sub["attachments"]],
             "확인필요": sub["issues"], "참고": sub["warnings"]}
 
@@ -685,6 +697,7 @@ def erp_plan(plan, context):
 
 def erp_transfer(sub, context):
     """1212 원천세 이체 ERP 행: 0360 보통예금, 증빙 9(기타), 거래처 없음, 수취 = 운영비 계좌."""
+    operating = operating_account()
     account = context["account"]
     accounting = date_value(sub["head"]["accountingDate"] or context["today"])
     usable = {str(item["typeCd"]) for item in context["transferCashTypes"]}
@@ -704,8 +717,8 @@ def erp_transfer(sub, context):
                "trCd": "", "trNm": "", "regNb": "",
                "empCd": account["userCode"], "empNm": account["userName"],
                "deptCd": account["deptCode"], "deptNm": account["deptName"],
-               "bankCd": OPERATING["bankCd"], "bankNm": OPERATING["bankNm"], "baNb": OPERATING["account"],
-               "depositorDc": OPERATING["holder"], "realDepositorDc": "", "realDepositorFg": "",
+               "bankCd": operating["bankCd"], "bankNm": operating["bankNm"], "baNb": operating["account"],
+               "depositorDc": operating["holder"], "realDepositorDc": "", "realDepositorFg": "",
                "cashCd": TRANSFER_CASH, "cashNm": "", "rmkDc": payment["memo"],
                "pjtCd": (project or {}).get("pjtCd", ""), "pjtNm": "", "carCd": "", "carNb": "",
                "issNo": "", "issSq": 0, "cashDt": "", "cashSq": None, "taxTy": "",
@@ -950,6 +963,16 @@ def status_command(args):
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
+def set_operating_command(args):
+    data = {"bankCd": args.bank_code.strip(), "bankNm": args.bank.strip(),
+            "account": re.sub(r"\D", "", args.account), "holder": args.holder.strip()}
+    if not all(data.values()):
+        raise ExpenseError("은행코드·은행명·계좌번호·예금주를 모두 지정하세요.")
+    OPERATING_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    OPERATING_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"운영비 계좌 저장: {data['bankNm']} …{data['account'][-4:]} {data['holder']} ({OPERATING_FILE})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -960,7 +983,7 @@ def main():
     command = commands.add_parser("scan", help="흩어진 증빙 파일을 사람별·서류별로 묶기 (네트워크 없음)")
     command.add_argument("folder", nargs="+", help="폴더(하위 폴더 포함) 또는 파일. 여러 개 가능")
     command.add_argument("--name", action="append", help="지급 대상 이름을 알면 반복해서 지정 (이름 판단이 정확해짐)")
-    command.add_argument("--alias", action="append", help="영문 파일명 연결. 예: \"Minjung Kal=갈민정\"")
+    command.add_argument("--alias", action="append", help="영문 파일명 연결. 예: \"Bada Gal=갈바다\"")
     command.add_argument("--out", help="묶음 결과 저장 파일 (init에 씀)")
     command.set_defaults(run=scan_command)
     command = commands.add_parser("init", help="scan 결과로 spec 뼈대 만들기")
@@ -992,6 +1015,12 @@ def main():
     command.add_argument("plan")
     command.add_argument("--transfer", action="store_true", help="같은 검토안의 원천세 이체(1212)를 임시보관")
     command.set_defaults(run=draft_command)
+    command = commands.add_parser("set-operating", help="원천세를 받는 회사 운영비 계좌를 이 PC 설정에 저장 (한 번)")
+    command.add_argument("--bank-code", required=True, help="은행코드. 예: 040(국민)")
+    command.add_argument("--bank", required=True)
+    command.add_argument("--account", required=True)
+    command.add_argument("--holder", required=True)
+    command.set_defaults(run=set_operating_command)
     command = commands.add_parser("status", help="전문가 활용비 작업 기록")
     command.set_defaults(run=status_command)
     args = parser.parse_args()
