@@ -229,7 +229,7 @@ TEMPLATE = ('<p>지출내역</p><table mapping_key="table2"><tr><td>순번</td><
             '<tr><td><input mapping_key="bankNm" value="은행"></td></tr></table>'
             '<input mapping_key="totSumAm" value="총">'
             '<table><tr><td><p>MYSC 출금계좌</p></td><td><p><span>개별계좌 사업은 계좌번호 끝자리 기재해주세요</span></p>'
-            '<p><span>ex. 국민 온드림 236243</span></p></td></tr>'
+            '<p><span>ex. 국민 온드림 123456</span></p></td></tr>'
             '<tr><td><p>비고</p></td><td><p><span>경영기획팀 전달사항, 첨부파일 비밀번호 등</span></p></td></tr></table>')
 
 
@@ -410,6 +410,22 @@ def check_layout_compat():
     print("호환: 1211 기본 서식 검사 유지 통과")
 
 
+def check_vendor_layouts():
+    # 스마트빌: 상호가 칸 너비에서 끊겨 '(법인명)' 줄로 이어진다
+    lines = ["    상   호 가나렌탈주식회사 테      홍길동         상   호 주식회사 엠와이소셜     김대표",
+             "    (법인명) 크노센터         성명               (법인명) 컴퍼니           성명"]
+    assert tax.wrapped_party_names(lines) == ("가나렌탈주식회사 테크노센터", "주식회사 엠와이소셜컴퍼니")
+    # 복호화 계좌에 하이픈이 섞여 있어도 숫자만 보낸다
+    assert tax.plain_account("123-4567-8901-234") == "12345678901234"
+    assert tax.plain_account("123-가나") == ""
+    # 같은 날 정기 렌탈과 수리비가 함께 승인됐으면, 이번 적요와 같은 정기 건을 고른다
+    docs = [document("A", "1", "10월 사무기기렌탈", issDt="20261030", trNm="가나렌탈", rmkDc="10월 사무기기렌탈", cashCd="A994"),
+            document("B", "1", "수리비", issDt="20261030", trNm="가나렌탈", rmkDc="수리비", cashCd="0350")]
+    assert tax.vendor_precedent(docs, "가나렌탈", "11월 사무기기렌탈")["row"]["cashCd"] == "A994"
+    assert tax.vendor_precedent(docs, "가나렌탈")["row"]["cashCd"] == "0350"
+    print("거래처 서식: 끊긴 상호·하이픈 계좌·같은 날 별건 구분 통과")
+
+
 if __name__ == "__main__":
     check_parse()
     check_plan()
@@ -417,3 +433,4 @@ if __name__ == "__main__":
     check_render()
     check_resume()
     check_layout_compat()
+    check_vendor_layouts()

@@ -206,15 +206,18 @@ class Client:
                                  path, int(time.time()), secrets.token_hex(16))
         if pdf:
             if path != "/ecm/ecm001A01" or params != {"moduleGbn": "EAP"}:
-                raise ExpenseError("전자결재 증빙 PDF 업로드만 지원합니다.")
+                raise ExpenseError("전자결재 첨부 업로드만 지원합니다.")
             file = Path(pdf)
             raw = file.read_bytes()
-            if not raw.startswith(b"%PDF-") or any(char in file.name for char in '\r\n"'):
+            content_type = UPLOAD_TYPES.get(file.suffix.lower())
+            if content_type is None or any(char in file.name for char in '\r\n"'):
+                raise ExpenseError(f"첨부할 수 없는 파일입니다: {file.name} (가능: {', '.join(sorted(UPLOAD_TYPES))})")
+            if file.suffix.lower() == ".pdf" and not raw.startswith(b"%PDF-"):
                 raise ExpenseError("PDF 내용 또는 파일명을 확인하세요.")
             boundary = "mysc-expense-" + secrets.token_hex(16)
             body = (f'--{boundary}\r\nContent-Disposition: form-data; name="moduleGbn"\r\n\r\nEAP\r\n'
                     f'--{boundary}\r\nContent-Disposition: form-data; name="file[]"; filename="{file.name}"\r\n'
-                    'Content-Type: application/pdf\r\n\r\n').encode() + raw + f'\r\n--{boundary}--\r\n'.encode()
+                    f'Content-Type: {content_type}\r\n\r\n').encode() + raw + f'\r\n--{boundary}--\r\n'.encode()
             headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
         elif path in ("/ecm/ecm001A03", "/ecm/ecm001A04"):
             # ECM 조회는 네이티브 ajaxEbp의 기본 form 인코딩을 사용한다.
@@ -259,12 +262,14 @@ class Client:
             "sunginNb": "", "tabFg": "1", "baNbList": [], "isShowCardPrivacy": "", "isShowAccountPrivacy": ""})
 
     def cards(self, start, end, card_name, include_applied=False):
+        """card_name은 카드 이름 하나 또는 목록이다. 사업용 체크카드는 한 사업에 사람마다 카드가 있어 목록으로 받는다."""
+        names = [card_name] if isinstance(card_name, str) else list(card_name)
         params = {"issDtFrom": start, "issDtTo": end, "regNb": "", "trNm": "",
                   "amFrom": "", "amTo": "", "sunginNb": "", "tabFg": "1",
                   "baNbList": [], "isShowCardPrivacy": "", "isShowAccountPrivacy": ""}
-        cards = [card for card in self.card_list(start, end) if card.get("cardNm") == card_name]
-        if len(cards) != 1:
-            raise ExpenseError("이름이 정확히 일치하는 카드를 한 개 선택할 수 없습니다.")
+        cards = [card for card in self.card_list(start, end) if card.get("cardNm") in names]
+        if not names or len(names) != len(set(names)) or len(cards) != len(names):
+            raise ExpenseError("이름이 정확히 일치하는 카드를 한 개씩 선택할 수 없습니다.")
         params["baNbList"] = [{"baNb": row["cardCd"], "cardFg": row["cardFg"]} for row in cards]
         indexes = self.post(API + "0ap00029", params)
         rows = []
@@ -274,11 +279,12 @@ class Client:
             rows.extend(self.post(API + "0ap00030", {**params, "cardKeyList": keys,
                                                      "usingCardList": [], "linkKey": ""}))
         card_types = {row["cardCd"]: row["cardFg"] for row in cards}
+        card_names = {row["cardCd"]: row["cardNm"] for row in cards}
         for row in rows:
             if row.get("cardCd") not in card_types or not start <= row["issDt"] <= end:
                 raise ExpenseError("선택한 카드 또는 기간 밖의 거래가 반환됐습니다.")
             row["cardFg"] = card_types[row["cardCd"]]
-            row["cardNm"] = card_name
+            row["cardNm"] = card_names[row["cardCd"]]
         if include_applied:
             return rows
         return [row for row in rows if row.get("appYn") == "N"
@@ -355,7 +361,8 @@ def verify_receipt(transaction, receipts):
             raise ExpenseError("영수증 상세조회 결과의 회사 또는 거래순번이 다릅니다.")
 
 
-def collect(client, start, end, form_id, card_name, accounting_date=""):
+def collect(client, start, end, form_id, card_name, accounting_date="", history=None):
+    """history를 주면 그 승인 이력을 그대로 쓴다(호출한 쪽이 더 긴 기간을 이미 조회한 경우)."""
     start, end = date_value(start), date_value(end)
     if start > end:
         raise ExpenseError("시작일이 종료일보다 늦습니다.")
@@ -381,7 +388,7 @@ def collect(client, start, end, form_id, card_name, accounting_date=""):
             "accountingDate": accounting_date, "cards": cards, "receipts": receipts,
             "dateRules": client.post("/personal/modulecommon/config/getConfig", {
                 "syscfg": [{"moduleCd": "A", "ctrCd": key} for key in ("51", "60", "68", "Z3")]}),
-            "history": client.history(since, end, form_id),
+            "history": history if history is not None else client.history(since, end, form_id),
             "cashTypes": client.post("/personal/APCodePicker/ApAcashcdTypeCode", {
                 "helpTy": "ACASHCD_TYPE_CODE", "langkind": "KOR", "multiCode": [int(form_id)]}),
             "projects": client.codepicker("SPJT_CODE_AUTH", empCd=client.erp["userCode"], useYn="ALL"),
@@ -871,7 +878,7 @@ def match_command(args):
 
 def show_plan(plan):
     print(plan["head"]["docTitle"])
-    print(f"카드: {plan['source'].get('cardName', '미지정')} / 회계처리일: {plan['head']['isuDt'] or '확인 필요'}")
+    print(f"카드: {card_label(plan['source'].get('cardName')) or '미지정'} / 회계처리일: {plan['head']['isuDt'] or '확인 필요'}")
     for message in plan.get("unresolved", []):
         print("전체 확인: " + message)
     for index, item in enumerate(plan["rows"], 1):
@@ -974,6 +981,10 @@ def exclude(args):
     show_plan(plan)
 
 
+def card_label(card_name):
+    return ", ".join(card_name) if isinstance(card_name, list) else str(card_name or "")
+
+
 def review_html(plan):
     escape = lambda value: html.escape(str(value if value is not None else ""))
     sections = []
@@ -1030,7 +1041,7 @@ def review_html(plan):
             "th,td{text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid #ddd}th{width:150px}"
             "aside{padding:16px;background:#f3f4f5}p{color:#604619}</style>"
             f"<h1>{escape(plan['head']['docTitle'])}</h1>"
-            f"<p>카드: {escape(plan['source'].get('cardName'))} · 회계처리일: {escape(plan['head']['isuDt'] or '확인 필요')}</p>"
+            f"<p>카드: {escape(card_label(plan['source'].get('cardName')))} · 회계처리일: {escape(plan['head']['isuDt'] or '확인 필요')}</p>"
             f"<p><strong>{escape(summary)}</strong></p>{notes}"
             "<aside>그룹웨어에서 조회한 카드 승인정보의 검토용 화면입니다. 원본 영수증 이미지나 제출용 증빙 파일이 아닙니다. "
             "각 거래의 승인일자·승인번호·금액을 대조했습니다. 추가 품목 영수증이 필요한 지출은 해당 원본을 별도로 확인하세요.</aside>"
@@ -1200,6 +1211,38 @@ def render_native(initial, uc, title, today, layout=(2, 2), body_hook=None, wrap
     return result
 
 
+def fill_labeled_cells(body, fields):
+    """본문 하단 '이름 | 값' 2칸 행에서 값 칸의 글자만 바꾼다(예: 은행명·계좌번호·비고).
+    양식 기본 문구 대신 과거 같은 사업 문서의 값을 넣을 때 쓴다. 서식이 다르면 멈춘다."""
+    for label, value in fields.items():
+        pattern = re.compile(r"(<tr\b[^>]*>\s*<td\b[^>]*>(?:(?!</td>).)*?" + re.escape(label)
+                             + r"(?:(?!</td>).)*?</td>\s*<td\b[^>]*>)((?:(?!</td>).)*?)(</td>)", re.S | re.I)
+        matches = [match for match in pattern.finditer(body)
+                   if re.sub(r"<[^>]+>|\s", "", match[0].split("</td>", 1)[0]) == label]
+        if len(matches) != 1:
+            raise ExpenseError(f"전자결재 본문 하단의 '{label}' 칸을 한 곳으로 찾을 수 없습니다. 양식이 바뀌었는지 확인하세요.")
+        match = matches[0]
+        # 값 칸의 첫 문단·글자 서식은 그대로 두고 글자만 바꾼다. 여러 줄이면 <br>로 잇는다.
+        paragraph = re.search(r"<p\b[^>]*>", match[2], re.I)
+        span = re.search(r"<span\b[^>]*>", match[2], re.I)
+        text = "<br>".join(html.escape(line) for line in str(value).split("\n"))
+        cell = ((paragraph[0] if paragraph else "<p>") + (span[0] if span else "<span>")
+                + text + "</span></p>")
+        body = body[:match.start(2)] + cell + body[match.end(2):]
+    return body
+
+
+def native_contents(initial, uc, plan, today):
+    """plan["native"]가 있으면 그 사업의 과거 문서 모양(결재란 머리 유무·하단 칸 값)을 따른다."""
+    native = plan.get("native") or {}
+    fields = native.get("fields") or {}
+    hook = (lambda body: fill_labeled_cells(body, fields)) if fields else None
+    contents = render_native(initial, uc, plan["head"]["docTitle"], today, body_hook=hook, wrap=native.get("wrap", True))
+    if any(html.escape(str(value).split("\n")[0]) not in contents for value in fields.values()):
+        raise ExpenseError("전자결재 본문 하단에 검토안 값이 반영되지 않았습니다.")
+    return contents
+
+
 def verify_native_links(contents, rows):
     links = []
     for _, href in re.findall(r'''\bhref=(["'])(.*?)\1''', contents, re.S | re.I):
@@ -1215,6 +1258,25 @@ def verify_native_links(contents, rows):
         raise ExpenseError("전자결재 본문의 영수증 링크가 원본 거래와 일치하지 않습니다.")
 
 
+UPLOAD_TYPES = {".pdf": "application/pdf", ".xls": "application/vnd.ms-excel",
+                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".csv": "text/csv",
+                ".hwp": "application/x-hwp", ".hwpx": "application/haansofthwpx",
+                ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".zip": "application/zip"}
+
+
+def file_entry(path):
+    """첨부할 파일 하나. 저장 직전·재조회 때 같은 파일인지 해시로 확인한다."""
+    file = Path(path).resolve(strict=True)
+    if file.suffix.lower() not in UPLOAD_TYPES:
+        raise ExpenseError(f"첨부할 수 없는 파일입니다: {file.name} (가능: {', '.join(sorted(UPLOAD_TYPES))})")
+    raw = file.read_bytes()
+    if file.suffix.lower() == ".pdf" and not raw.startswith(b"%PDF-"):
+        raise ExpenseError(f"PDF 내용을 확인하세요: {file.name}")
+    return {"path": str(file), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
 def eap_init(client, form_id, appro_key="", doc_id=0):
     return client.post("/eap/eap110A03", {"docID": doc_id, "formID": str(form_id), "approkey": appro_key,
                        "draftTp": "", "reDraft": "", "docType": "", "doc_auth": 0,
@@ -1226,8 +1288,8 @@ def eap_draft_payload(initial, client, plan, appro_key, contents, attachments=()
     if data.get("appdocinfo") or len(data["docnumtype"]) != 1 or not data["hidAppDocLine"]:
         raise ExpenseError("신규 전자결재 기본 설정을 확인할 수 없습니다.")
     uc, form = client.uc, data["form_info"]
-    if str(form["form_id"]) != str(form_id) or str(form_id) not in ("1211", "1210", "1212") or str(data["outProcessInfo"]["contents_tp"]) != "3":
-        raise ExpenseError("검증한 지출결의 양식(1211 법인카드, 1210 세금계산서·전문가 활용비, 1212 원천세 자금이체)만 임시저장할 수 있습니다.")
+    if str(form["form_id"]) != str(form_id) or str(form_id) not in ("1211", "1210", "1212", "1216") or str(data["outProcessInfo"]["contents_tp"]) != "3":
+        raise ExpenseError("검증한 지출결의 양식(1211 법인카드, 1210 세금계산서·전문가 활용비, 1212 원천세 자금이체, 1216 사업용 체크카드)만 임시저장할 수 있습니다.")
     params = {"doc_id": 0, "form_id": int(form["form_id"]), "numbering_id": data["docnumtype"][0]["cd_val"],
               "rep_dt": None, "repdt_mod_yn": "0", "co_id": uc["compSeq"], "dept_id": uc["deptSeq"],
               "biz_id": uc["bizSeq"], "user_id": uc["empSeq"], "co_nm": uc["compName"],
@@ -1293,21 +1355,32 @@ def verify_saved(client, journal):
     if "%3C" in contents[:30].upper():
         contents = urllib.parse.unquote(contents)
     verify_native_links(contents, saved["detail"])
-    if journal.get("pdf"):
-        attached = eap["resultMap"]["fileAttachInfo"]
-        if len(attached) != 1 or not attached[0].get("fileKey"):
-            raise ExpenseError("전자결재에 명세서 PDF가 연결되지 않았습니다.")
+    for value in ((expected.get("native") or {}).get("fields") or {}).values():
+        if html.escape(str(value).split("\n")[0]) not in contents:
+            raise ExpenseError("저장된 전자결재 본문 하단 값(은행·계좌·비고 등)이 검토안과 다릅니다.")
+    sources = ([journal["pdf"]] if journal.get("pdf") else []) + list(journal.get("files", []))
+    if sources:
+        attached = sorted(eap["resultMap"]["fileAttachInfo"], key=lambda item: item.get("fileSeq", 0))
+        if len(attached) != len(sources) or not all(file.get("fileKey") for file in attached):
+            raise ExpenseError(f"전자결재 첨부가 {len(attached)}개입니다. 검토안의 {len(sources)}개와 다릅니다.")
         auth = {"compSeq": client.uc["compSeq"], "empSeq": client.uc["empSeq"],
                 "docId": journal["docId"], "migYn": "0"}
-        params = {"moduleGbn": "EAP", "authKeyMap": json.dumps(auth), "fileSn": [attached[0]["fileKey"]]}
-        metadata = client.post("/ecm/ecm001A04", {**params, "condition": "99"})["list"]
-        if len(metadata) != 1 or metadata[0]["fileId"] != journal["attachments"][0]["fileId"]:
-            raise ExpenseError("저장한 PDF의 파일 식별자가 다릅니다.")
-        downloaded = client.post("/ecm/ecm001A03", {**params, "filename": Path(journal["pdf"]["path"]).name,
-                                 "groupSeq": client.uc["groupSeq"]}, binary=True)
-        if hashlib.sha256(downloaded).hexdigest() != journal["pdf"]["sha256"]:
-            raise ExpenseError("저장 문서에서 다운로드한 PDF가 원본과 다릅니다.")
-        journal["verifiedPdf"] = {"fileKey": attached[0]["fileKey"], "sha256": journal["pdf"]["sha256"], "bytes": len(downloaded)}
+        expected = {item["fileId"]: source for item, source in zip(journal["attachments"], sources)}
+        verified = []
+        for file in attached:
+            params = {"moduleGbn": "EAP", "authKeyMap": json.dumps(auth), "fileSn": [file["fileKey"]]}
+            metadata = client.post("/ecm/ecm001A04", {**params, "condition": "99"})["list"]
+            if len(metadata) != 1 or metadata[0]["fileId"] not in expected:
+                raise ExpenseError("저장한 첨부의 파일 식별자가 다릅니다.")
+            source = expected.pop(metadata[0]["fileId"])
+            downloaded = client.post("/ecm/ecm001A03", {**params, "filename": Path(source["path"]).name,
+                                     "groupSeq": client.uc["groupSeq"]}, binary=True)
+            if hashlib.sha256(downloaded).hexdigest() != source["sha256"]:
+                raise ExpenseError(f"저장 문서에서 다운로드한 첨부가 원본과 다릅니다: {Path(source['path']).name}")
+            verified.append({"fileKey": file["fileKey"], "name": Path(source["path"]).name, "sha256": source["sha256"], "bytes": len(downloaded)})
+        if journal.get("pdf"):
+            journal["verifiedPdf"] = next(v for v in verified if v["sha256"] == journal["pdf"]["sha256"])
+        journal["verifiedFiles"] = verified
     journal["verifiedContent"] = contents
     journal["status"] = "verified"
 
@@ -1386,14 +1459,18 @@ def continue_draft(client, journal, journal_path):
     if state not in ("prepared", "pdf_uploaded", "link_saved", "erp_saved"):
         raise ExpenseError(f"{state}: 쓰기 결과가 불명확합니다. 재전송하지 않았습니다. status --verify로 먼저 확인하세요.")
     plan, pdf = journal["plan"], journal.get("pdf")
-    if pdf and hashlib.sha256(Path(pdf["path"]).read_bytes()).hexdigest() != pdf["sha256"]:
-        raise ExpenseError("첨부할 PDF가 변경됐습니다.")
+    for source in ([pdf] if pdf else []) + list(journal.get("files", [])):
+        if hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest() != source["sha256"]:
+            raise ExpenseError(f"첨부할 파일이 변경됐습니다: {Path(source['path']).name}")
     if state != "erp_saved":
         validation = journal.get("validationPlan", plan)
         rows = preflight(client, validation)
+        # 선급비용(1216)은 행 사용부서를 그 사업의 예산 부서(과거 문서 기준)로 쓴다.
+        budget = ((plan.get("prepaid") or {}).get("project") or {}).get("dept") or {}
+        allowed_depts = {str(client.erp["deptCode"])} | ({str(budget["deptCd"])} if budget.get("deptCd") else set())
         if sorted((row["cardDt"], str(row["cardSq"])) for row in rows) != sorted((item["expense"]["cardDt"], str(item["expense"]["cardSq"])) for item in plan["rows"]):
             raise ExpenseError("재개 대상 거래 구성이 변경됐습니다.")
-        if any(row.get("bankCd") or row.get("baNb") or row.get("carCd") or str(row["empCd"]) != str(client.erp["userCode"]) or str(row["deptCd"]) != str(client.erp["deptCode"]) for row in rows):
+        if any(row.get("bankCd") or row.get("baNb") or row.get("carCd") or str(row["empCd"]) != str(client.erp["userCode"]) or str(row["deptCd"]) not in allowed_depts for row in rows):
             raise ExpenseError("본인·현재 부서의 계좌·차량 정보가 없는 카드 거래만 지원합니다.")
         by_key = {(row["cardDt"], str(row["cardSq"])): row for row in rows}
         for item in plan["rows"]:
@@ -1404,19 +1481,25 @@ def continue_draft(client, journal, journal_path):
         initial = eap_init(client, form["formId"])
         if initial["resultMap"].get("appdocinfo") or len(initial["resultMap"]["docnumtype"]) != 1:
             raise ExpenseError("신규 전자결재 양식 초기화를 확인할 수 없습니다.")
-        if pdf:
+        uploads = ([pdf] if pdf else []) + list(journal.get("files", []))
+        if uploads:
+            journal["attachments"] = []
             save("pdf_upload_attempted")
-            try:
-                uploaded = client.post("/ecm/ecm001A01", {"moduleGbn": "EAP"}, pdf=pdf["path"])
-            finally:
-                journal["uploadResponse"] = client.last_response
+            for source in uploads:
+                try:
+                    uploaded = client.post("/ecm/ecm001A01", {"moduleGbn": "EAP"}, pdf=source["path"])
+                finally:
+                    journal["uploadResponse"] = client.last_response
+                    save()
+                if len(uploaded["list"]) != 1 or not uploaded["list"][0].get("fileId"):
+                    raise ExpenseError("첨부 업로드 결과를 확인할 수 없습니다. 재전송하지 않습니다.")
+                name = Path(source["path"])
+                journal["attachments"].append({"fileId": uploaded["list"][0]["fileId"], "fileName": name.stem,
+                                               "fileExtsn": name.suffix.lower().lstrip("."), "fileSize": source["bytes"],
+                                               "noConvertFileSize": source["bytes"], "moduleGbn": "EAP",
+                                               "authKeyMap": {"compSeq": client.uc["compSeq"], "empSeq": client.uc["empSeq"],
+                                                              "docId": 0, "migYn": "0"}})
                 save()
-            if len(uploaded["list"]) != 1 or not uploaded["list"][0].get("fileId"):
-                raise ExpenseError("PDF 업로드 결과를 확인할 수 없습니다. 재전송하지 않습니다.")
-            journal["attachments"] = [{"fileId": uploaded["list"][0]["fileId"], "fileName": Path(pdf["path"]).stem,
-                                       "fileExtsn": "pdf", "fileSize": pdf["bytes"], "noConvertFileSize": pdf["bytes"],
-                                       "moduleGbn": "EAP", "authKeyMap": {"compSeq": client.uc["compSeq"],
-                                       "empSeq": client.uc["empSeq"], "docId": 0, "migYn": "0"}}]
         save("pdf_uploaded")
     if journal["status"] == "pdf_uploaded":
         save("link_attempted")
@@ -1443,9 +1526,10 @@ def continue_draft(client, journal, journal_path):
         save("erp_saved")
     initial = eap_init(client, form["formId"], journal["approKey"])
     today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime("%Y-%m-%d")
-    contents = render_native(initial, client.uc, head["docTitle"], today)
+    contents = native_contents(initial, client.uc, plan, today)
     verify_native_links(contents, detail)
-    payload = eap_draft_payload(initial, client, plan, journal["approKey"], contents, journal.get("attachments", []))
+    payload = eap_draft_payload(initial, client, plan, journal["approKey"], contents, journal.get("attachments", []),
+                                form_id=str(form["formId"]))
     journal["eapPayload"] = payload
     save("eap_attempted")
     try:
@@ -1518,7 +1602,14 @@ def draft(args):
         if not raw.startswith(b"%PDF-"):
             raise ExpenseError("증빙 PDF를 확인하세요.")
         pdf = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-    if any(item.get("amountAdjustment") and (not pdf or item["amountAdjustment"]["sha256"] != pdf["sha256"]) for item in plan["rows"]):
+    files = [file_entry(path) for path in [*full_plan.get("attachments", []), *(args.attach or [])]]
+    if pdf and any(file["sha256"] == pdf["sha256"] for file in files):
+        files = [file for file in files if file["sha256"] != pdf["sha256"]]
+    if len({file["sha256"] for file in files}) != len(files):
+        raise ExpenseError("같은 첨부 파일이 두 번 지정됐습니다.")
+    # 통장 거래내역서(엑셀) 근거는 저장 직전 파일 해시로 확인한다(사업용 체크카드 흐름, 첨부로도 붙는다).
+    if any(item.get("amountAdjustment") and item["amountAdjustment"].get("source") != "bankStatement"
+           and (not pdf or item["amountAdjustment"]["sha256"] != pdf["sha256"]) for item in plan["rows"] if not item.get("excluded")):
         raise ExpenseError("금액 수정 근거와 동일한 PDF를 첨부해야 합니다.")
     key = hashlib.sha256("|".join(sorted(identities)).encode()).hexdigest()
     directory = CONFIG / "drafts"
@@ -1528,7 +1619,7 @@ def draft(args):
     with exclusive(directory / ".lock"):
         if journal_path.exists():
             journal = read_private(journal_path)
-            if plan["head"] != journal["plan"]["head"] or [item["expense"] for item in plan["rows"]] != [item["expense"] for item in journal["plan"]["rows"]] or pdf != journal.get("pdf"):
+            if plan["head"] != journal["plan"]["head"] or [item["expense"] for item in plan["rows"]] != [item["expense"] for item in journal["plan"]["rows"]] or pdf != journal.get("pdf") or files != journal.get("files", []):
                 raise ExpenseError("이미 저장을 시도한 거래의 내용이 변경됐습니다. 기존 문서를 먼저 확인하세요.")
         else:
             for existing, previous in own_journals(client):
@@ -1539,6 +1630,8 @@ def draft(args):
                        "validationPlan": full_plan}
             if pdf:
                 journal["pdf"] = pdf
+            if files:
+                journal["files"] = files
             write_private(journal_path, journal)
         continue_draft(client, journal, journal_path)
         print(f"임시보관 및 증빙 검증 완료: {journal['docId']} / {plan['head']['docTitle']}")
@@ -1659,6 +1752,7 @@ def main():
     command = commands.add_parser("draft", help="카드 지출을 임시보관하고 ERP·전자결재·영수증·PDF 재조회")
     command.add_argument("plan")
     command.add_argument("--pdf", help="문서에 첨부할 금액 수정 근거 PDF")
+    command.add_argument("--attach", action="append", help="추가 첨부 파일(반복 가능). pdf·xls·xlsx·csv·hwp·docx·jpg·png·zip 등")
     command.set_defaults(run=draft)
     args = parser.parse_args()
     try:

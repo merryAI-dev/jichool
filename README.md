@@ -30,7 +30,7 @@ git clone https://github.com/merryAI-dev/jichool.git ~/.claude/skills/jichool
 
 정상 로그인한 본인 계정으로 카드·원본 영수증을 조회하고, 현대카드 PDF 명세서와 대조한 뒤 전자결재에 임시보관합니다. CLI는 Python 표준 라이브러리에 PDF 읽기용 `pypdfium2`(전문가 활용비는 사진 변환용 `Pillow`)만 더해 씁니다. 두 패키지 모두 macOS·Windows·Linux용 완성본이 있어 빌드가 없습니다. 그룹웨어 API를 직접 호출합니다. 외부 AI API·웹 서버·브라우저 자동화는 사용하지 않습니다.
 
-Claude가 따르는 진행 절차는 같은 폴더의 `SKILL.md`에 있으며, 스킬은 아래 명령과 JSON 응답을 호출할 뿐 새로운 API 연동을 추가하지 않습니다.
+Claude가 따르는 진행 절차는 같은 폴더의 `SKILL.md`에 있고, 흐름별 세부 절차는 `ONBOARDING.md`(설치·연결)·`TAXINVOICE.md`(세금계산서)·`EXPERTFEE.md`(전문가 활용비)·`PREPAID.md`(선급비용 상계)·`TONGJANG.md`(통장내역)·`EVIDENCE.md`(증빙 폴더링)로 나눠 필요할 때만 읽습니다. 스킬은 아래 명령과 JSON 응답을 호출할 뿐 새로운 API 연동을 추가하지 않습니다.
 
 ## 처음 한 번: 설치와 정상 로그인
 
@@ -219,6 +219,18 @@ uv run taxinvoice.py status --verify
 - 작업 기록은 `~/.config/mysc-expense/tax-drafts/`에 승인번호 기준으로 저장해 같은 세금계산서를 두 번 저장하지 않습니다.
 - `uv run test_taxinvoice.py`는 가상 세금계산서로 읽기·검토안·본문·저장 재개를 검증합니다. 본문 생성은 승인된 실제 문서(2026-05)의 바인딩 데이터로 재현해 저장된 본문과 텍스트가 일치함을 별도로 확인했습니다.
 
+## 선급비용 상계 — 사업용 체크카드 (양식 1216)
+
+`prepaid.py`는 사업비 통장 체크카드 사용분을 사업별·월별 1216 지출결의로 만듭니다. 사업·카드·제목·지급요청일 규칙·용도·적요·본문 하단(은행·계좌·비고)은 코드에 정해 두지 않고, 실행할 때마다 본인의 최근 12개월 승인 1216 문서를 조회해 정합니다. 통장 거래내역(xls·xlsx·csv·html)을 주면 그룹웨어 카드 거래와 금액·날짜로 대조하고, 승인 후 취소된 짝과 이체를 구분합니다.
+
+```sh
+uv run prepaid.py projects                       # 과거 문서로 본 사업·카드 목록
+uv run prepaid.py prepare --month 2026-11 --statement 통장.xls --out ~/.config/mysc-expense/state/prepaid.plan.json
+uv run expense.py inspect <plan>                 # 질문 확인, 이후 edit·exclude·check·draft는 법인카드와 같음
+```
+
+진행 절차는 [PREPAID.md](PREPAID.md)에 있습니다. `uv run test_prepaid.py`는 가상 사업·통장으로 제목·본문 하단·통장 대조·행 제안을 검증합니다.
+
 ## 그룹웨어 조회 API (`amaranth.py`)
 
 열람 권한이 있는 전자결재 문서를 찾고 읽는 조회 전용 계층입니다. Claude 스킬과 GPT 함수 호출이 같은 카탈로그를 씁니다.
@@ -227,7 +239,7 @@ uv run taxinvoice.py status --verify
 uv run amaranth.py browser    # 분리된 프로필의 연결용 Chrome 창 (로그인은 사용자가)
 uv run amaranth.py login      # 그 창의 로그인 세션을 저장 (expense.py와 공유)
 uv run amaranth.py ops        # 조회 작업 목록
-uv run amaranth.py call document_search '{"doc_no": "MYSC-2025-4940"}'
+uv run amaranth.py call document_search '{"doc_no": "MYSC-2025-9001"}'
 uv run amaranth.py tools --format openai   # GPT 함수 정의
 ```
 
@@ -271,3 +283,7 @@ uv run test_expense.py /비공개/실제.plan.json /비공개/신규양식조회
 | 제안 기준·기본 날짜 | 최근 183일의 본인 승인 이력, 최소 2개 문서의 일치, 사용월 말일·한국 날짜 기준 작성일 |
 
 테스트의 기본 입력은 가상 사용자·가상 카드입니다. 선택적인 실제 파일 검증은 사용자가 로컬에서 전달한 비공개 파일을 읽으며, 해당 파일을 저장소에 복사하지 않습니다. 모든 회사·카드사·양식에 대응하는 범용 연동 도구는 아닙니다.
+
+## 라이선스
+
+[MIT](LICENSE)

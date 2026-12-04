@@ -63,9 +63,23 @@ def party_names(text):
     corp = next((line for line in lines if line.count("(법인명)") == 2), "")
     second = [part.strip() for part in re.findall(r"\(법인명\)(.*?)(?:\(대표자\)|$)", corp)]
     if len(first) != 2:
-        return None, None
+        return wrapped_party_names(lines)
     second = second if len(second) == 2 else ["", ""]
     return tuple(" ".join(filter(None, (a, b))) or None for a, b in zip(first, second))
+
+
+def wrapped_party_names(lines):
+    """스마트빌 서식: '상   호 한국렌탈주식회사 테   대표자' 다음 줄 '(법인명) 크노센터   성명'처럼
+    상호가 칸 너비에서 끊겨 두 줄에 걸친다. 칸은 공백 두 칸 이상으로 나뉜다."""
+    name = next((line for line in lines if len(re.findall(r"상\s*호", line)) == 2), "")
+    corp = next((line for line in lines if line.count("(법인명)") == 2), "")
+    first = [re.split(r"\s{2,}", part.strip())[0] for part in re.split(r"상\s*호", name)[1:]]
+    cells = [re.split(r"\s{2,}", part.strip()) for part in corp.split("(법인명)")[1:]]
+    # 이 서식은 '(법인명) 이름 이어짐   성명'으로 끝난다. 아니면 다른 서식이니 추정하지 않는다.
+    if len(first) != 2 or len(cells) != 2 or any(cell[-1] != "성명" for cell in cells):
+        return None, None
+    second = [cell[0] if len(cell) > 1 else "" for cell in cells]
+    return tuple((a + b).strip() or None for a, b in zip(first, second))
 
 
 def parse_invoice(text):
@@ -84,12 +98,13 @@ def parse_invoice(text):
         raise ExpenseError("전자세금계산서·전자계산서 PDF가 아닙니다.")
     if "수정사유" in text and re.search(r"수정사유\s*[:：]?\s*\S*(환입|계약의해제|착오|공급가액변동|내국신용장)", text):
         raise ExpenseError("수정(세금)계산서는 아직 자동으로 처리하지 않습니다. 원 거래와 함께 재경팀과 확인하세요.")
-    approval = need(r"승인\s*번호\s*[:：]?\s*(\d{8})-?(\d{8})-?(\d{8})", "승인번호")
+    # 국세청 승인번호 24자리. 마지막 8자리는 발행 서비스(스마트빌 등)에 따라 영문 소문자가 섞인다.
+    approval = need(r"승인\s*번호\s*[:：]?\s*(\d{8})-?(\d{8})-?([0-9A-Za-z]{8})(?![0-9A-Za-z])", "승인번호")
     approval = "-".join(approval.groups())
     registrations = re.findall(r"등록\s*번호\s*[:：]?\s*(\d{3}-?\d{2}-?\d{5})", text)
     if len(registrations) < 2:
         raise ExpenseError("PDF에서 공급자·공급받는자 등록번호를 찾을 수 없습니다.")
-    date = r"(\d{4})\s*[-.년]\s*(\d{1,2})\s*[-.월]\s*(\d{1,2})일?"
+    date = r"(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})일?"     # 스마트빌은 2026/11/30
     money = r"(-?[\d,]+)"
     if kind == "세금계산서":
         line = need(date + r"\s+" + money + r"\s+" + money, "작성일자·공급가액·세액")
@@ -176,9 +191,20 @@ def approved_rows(documents):
     return sorted(rows, key=lambda entry: (entry["head"].get("isuDt") or "", entry["head"]["linkKey"]))
 
 
-def vendor_precedent(documents, supplier):
-    """같은 거래처로 승인된 가장 최근 행. 제목·적요·용도·프로젝트 제안에만 쓴다."""
+def memo_key(text):
+    """월·숫자를 뺀 적요. '10월 사무기기렌탈'과 '11월 사무기기렌탈'을 같은 건으로 본다."""
+    return re.sub(r"\d+\s*월|\d+|\s", "", str(text or ""))
+
+
+def vendor_precedent(documents, supplier, hint=""):
+    """같은 거래처로 승인된 가장 최근 행. 제목·적요·용도·프로젝트 제안에만 쓴다.
+    같은 거래처에 정기 건과 수리비 같은 별건이 섞여 있으면, 이번 적요·제목(hint)과 같은 건을 먼저 고른다."""
     matches = [entry for entry in approved_rows(documents) if same_party(entry["row"].get("trNm"), supplier)]
+    key = memo_key(hint)
+    if key:
+        alike = [entry for entry in matches
+                 if key in (memo_key(entry["row"].get("rmkDc")), memo_key(entry["head"].get("docTitle")))]
+        matches = alike or matches
     return matches[-1] if matches else None
 
 
@@ -200,7 +226,8 @@ def account_precedent(documents, mode, supplier, company):
 
 
 def plain_account(value):
-    value = str(value or "")
+    # 일부 거래처는 복호화 계좌가 '123-4567-8901-234'처럼 하이픈을 품고 저장돼 있다. 숫자만 남긴다.
+    value = re.sub(r"[-\s]", "", str(value or ""))
     return value if re.fullmatch(r"\d{6,20}", value) else ""
 
 
@@ -292,7 +319,9 @@ def build_plan(invoices, context, options):
             else:
                 issues.append(f"{label}: 합계 {invoice['total']:,}원 카드 결제를 {'여러 건 찾음' if matches else '못 찾음'}. "
                               "--paid-date로 결제일을 지정하세요 (이체로 냈으면 --paid-by transfer).")
-        precedent = vendor_precedent(context["documents"], supplier)
+        memos = options.get("memo") or []
+        hint = (memos[index if len(memos) > 1 else 0] if memos else "") or options.get("title") or ""
+        precedent = vendor_precedent(context["documents"], supplier, hint)
         items.append({"invoice": invoice, "supplier": supplier, "precedent": precedent,
                       "cardMatches": matches, "paidDate": paid, "paidBy": paid_by})
     if accounting[:6] < context["today"][:6]:
@@ -368,11 +397,8 @@ def build_plan(invoices, context, options):
     files = [invoice["file"] for invoice in invoices] + list(options.get("attach") or [])
     attachments = []
     for path in files:
-        path = Path(path).expanduser().resolve()
-        raw = path.read_bytes()
-        if not raw.startswith(b"%PDF-"):
-            raise ExpenseError(f"PDF만 첨부할 수 있습니다: {path.name}")
-        attachments.append({"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)})
+        # 세금계산서는 PDF, 함께 붙이는 근거(거래명세서·마감 엑셀·사업자등록증·통장 사본 등)는 그룹웨어가 받는 형식이면 된다.
+        attachments.append(ex.file_entry(Path(path).expanduser()))
     if len({item["sha256"] for item in attachments}) != len(attachments):
         raise ExpenseError("같은 파일을 두 번 첨부했습니다.")
     if mode == "recognition" and not options.get("attach"):
@@ -380,7 +406,7 @@ def build_plan(invoices, context, options):
     return {"schema": 1, "kind": "taxinvoice", "mode": mode, "head": head, "rows": rows,
             "invoices": invoices, "matching": [{key: item[key] for key in ("cardMatches", "paidDate", "paidBy")} for item in items],
             "body": {"withdraw": withdraw, "notes": notes}, "attachments": attachments,
-            "issues": issues, "warnings": warnings, "accountDigits": bank.get("decryptBaNb") or "",
+            "issues": issues, "warnings": warnings, "accountDigits": plain_account(bank.get("decryptBaNb")),
             "source": {"form": context["form"], "gisu": context["gisu"],
                        "precedents": [(item["precedent"] or {}).get("head", {}).get("linkKey", "") for item in items],
                        "account": banking["head"]["linkKey"] if banking else ""}}
@@ -548,7 +574,7 @@ def verify_tax(client, journal):
                 raise ExpenseError("저장 후 재조회 값이 다릅니다: " + field)
         if loaded.get("attrNm") and loaded["attrNm"] != invoice["type"]:
             raise ExpenseError(f"저장된 증빙구분({loaded['attrNm']})이 PDF({invoice['type']})와 다릅니다.")
-        if plan.get("accountDigits") and str(loaded.get("decryptBaNb") or "") != plan["accountDigits"]:
+        if plan.get("accountDigits") and plain_account(loaded.get("decryptBaNb")) != plain_account(plan["accountDigits"]):
             raise ExpenseError("저장 후 재조회한 수취 계좌가 이전 문서와 다릅니다.")
     eap = ex.eap_init(client, FORM_ID, journal["approKey"], journal["docId"])
     info = eap["resultMap"]["appdocinfo"]
@@ -628,7 +654,8 @@ def continue_draft(client, journal, path, validate_plan=None, verify=None):
             if len(uploaded["list"]) != 1 or not uploaded["list"][0].get("fileId"):
                 raise ExpenseError("PDF 업로드 결과를 확인할 수 없습니다. 재전송하지 않습니다.")
             journal["attachments"].append({
-                "fileId": uploaded["list"][0]["fileId"], "fileName": Path(item["path"]).stem, "fileExtsn": "pdf",
+                "fileId": uploaded["list"][0]["fileId"], "fileName": Path(item["path"]).stem,
+                "fileExtsn": Path(item["path"]).suffix.lower().lstrip("."),
                 "fileSize": item["bytes"], "noConvertFileSize": item["bytes"], "moduleGbn": "EAP",
                 "authKeyMap": {"compSeq": client.uc["compSeq"], "empSeq": client.uc["empSeq"], "docId": 0, "migYn": "0"}})
             save()
@@ -773,7 +800,7 @@ def main():
     command.add_argument("--paid-by", choices=("card", "transfer"), help="인식용: --paid-date의 결제 수단")
     command.add_argument("--note", action="append", help="비고 한 줄. 지정하면 기본 비고를 모두 대체")
     command.add_argument("--withdraw", action="append", help="MYSC 출금계좌 칸 한 줄. 인식용은 비워둔다")
-    command.add_argument("--attach", action="append", help="함께 본문 첨부할 PDF (카드 이용내역 등)")
+    command.add_argument("--attach", action="append", help="함께 본문 첨부할 파일(반복). 카드 이용내역·거래명세서·마감 엑셀·사업자등록증·통장 사본 등")
     command.add_argument("--out", required=True)
     command.set_defaults(run=prepare)
     command = commands.add_parser("check", help="현재 그룹웨어 데이터로 저장 전 검증 (쓰기 없음)")
